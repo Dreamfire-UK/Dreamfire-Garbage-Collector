@@ -101,7 +101,7 @@ namespace DreamfireGarbageCollector.Scripts
                     scheduler.enabled = schedulerOn;
                     yield return null;
 
-                    GarbageCollector.Mode expectedMode = schedulerOn ? GarbageCollector.Mode.Manual : GarbageCollector.Mode.Enabled;
+                    GarbageCollector.Mode expectedMode = schedulerOn ? GarbageCollector.Mode.Disabled : GarbageCollector.Mode.Enabled;
 
                     if (GarbageCollector.GCMode != expectedMode)
                     {
@@ -120,7 +120,8 @@ namespace DreamfireGarbageCollector.Scripts
                     }
 
                     Array.Clear(retained, 0, retained.Length);
-                    GC.Collect();
+                    if (schedulerOn) scheduler.CollectNow();
+                    else GC.Collect();
                     yield return null;
                     yield return null;
 
@@ -225,7 +226,8 @@ namespace DreamfireGarbageCollector.Scripts
                     Debug.Log(FormatResult(run + 1, result), this);
                     Array.Clear(retained, 0, retained.Length);
                     retained = null;
-                    GC.Collect();
+                    if (schedulerOn) scheduler.CollectNow();
+                    else GC.Collect();
                     yield return null;
                     yield return null;
                 }

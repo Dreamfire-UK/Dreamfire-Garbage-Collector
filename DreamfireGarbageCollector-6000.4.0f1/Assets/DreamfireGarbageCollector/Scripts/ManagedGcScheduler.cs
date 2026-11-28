@@ -5,7 +5,7 @@ using UnityEngine;
 using UnityEngine.Profiling;
 using UnityEngine.Scripting;
 using UnityEngine.InputSystem;
-using UnityEngine.InputSystem.LowLevel;
+using UnityEngine.SceneManagement;
 
 namespace DreamfireGarbageCollector.Scripts
 {
@@ -15,12 +15,12 @@ namespace DreamfireGarbageCollector.Scripts
         public static ManagedGcScheduler Instance { get; private set; }
 
         [Header("Tune per target platform")]
-        [SerializeField, Min(64)] int managedBudgetMb = 512;
+        [Tooltip("0 uses Silksong's system RAM based threshold (384-1024 MB).")]
+        [SerializeField, Min(0)] int managedBudgetMb = 0;
         [SerializeField, Min(0.1f)] float sampleIntervalSeconds = 1f;
-        [SerializeField, Range(0.5f, 0.95f)] float rearmAtBudgetFraction = 0.75f;
-        [SerializeField, Min(1f)] float minCollectionSpacingSeconds = 10f;
+        [SerializeField, Range(0.5f, 1f)] float rearmAtBudgetFraction = 1f;
+        [SerializeField, Min(1f)] float minCollectionSpacingSeconds = 1f;
         [SerializeField, Min(1)] int maxManagedBudgetMb = 1024;
-        [SerializeField, Min(1f)] float ineffectiveRetrySeconds = 120f;
         [SerializeField, Min(1f)] float idleSeconds = 300f;
         [SerializeField, Min(1f)] float idleCollectionIntervalSeconds = 120f;
 
@@ -31,13 +31,13 @@ namespace DreamfireGarbageCollector.Scripts
         public int AutomaticCollectionCount { get; private set; }
         public int IdleCollectionCount { get; private set; }
         public double EffectiveBudgetMb { get; private set; }
+        public bool DisabledManualCollect { get; set; }
 
         private bool _ownsGcMode = false;
         private bool _budgetCollectionArmed = true;
-        private bool _warnedOverBudget = false;
+        private bool _cleanupInProgress;
         private double _nextSampleTime = 0.0f;
         private double _lastCollectionTime = double.NegativeInfinity;
-        private double _nextAutomaticCollectionTime;
         private double _lastInputTime;
         private double _lastIdleCollectionTime;
         private readonly Queue<double> _automaticCollectionTimes = new Queue<double>(5);
@@ -65,23 +65,25 @@ namespace DreamfireGarbageCollector.Scripts
                 return;
             }
 
-            GarbageCollector.GCMode = GarbageCollector.Mode.Manual;
+            GarbageCollector.GCMode = GarbageCollector.Mode.Disabled;
             _ownsGcMode = true;
-            EffectiveBudgetMb = managedBudgetMb;
+            EffectiveBudgetMb = managedBudgetMb > 0
+                ? managedBudgetMb
+                : Math.Max(384.0, Math.Min(maxManagedBudgetMb, SystemInfo.systemMemorySize * 0.12102111566341002));
             _budgetCollectionArmed = true;
-            _nextAutomaticCollectionTime = 0;
             _nextSampleTime = 0;
             _automaticCollectionTimes.Clear();
             _lastInputTime = Time.realtimeSinceStartupAsDouble;
             _lastIdleCollectionTime = _lastInputTime;
-            InputSystem.onEvent += OnInputEvent;
+            SceneManager.sceneUnloaded += OnSceneUnloaded;
         }
 
         private void OnDisable()
         {
             if (!_ownsGcMode) return;
-            InputSystem.onEvent -= OnInputEvent;
-            if (GarbageCollector.GCMode == GarbageCollector.Mode.Manual) GarbageCollector.GCMode = GarbageCollector.Mode.Enabled;
+            SceneManager.sceneUnloaded -= OnSceneUnloaded;
+            if (GarbageCollector.GCMode == GarbageCollector.Mode.Disabled) GarbageCollector.GCMode = GarbageCollector.Mode.Enabled;
+            _cleanupInProgress = false;
             _ownsGcMode = false;
         }
 
@@ -94,7 +96,7 @@ namespace DreamfireGarbageCollector.Scripts
         {
             if (!_ownsGcMode) return;
 
-            if (GarbageCollector.GCMode != GarbageCollector.Mode.Manual)
+            if (GarbageCollector.GCMode != GarbageCollector.Mode.Disabled)
             {
                 Debug.LogError("GC mode changed externally; scheduler is stopping.", this);
                 enabled = false;
@@ -102,6 +104,7 @@ namespace DreamfireGarbageCollector.Scripts
             }
 
             double now = Time.realtimeSinceStartupAsDouble;
+            if (HadMeaningfulInput()) NotifyActivity();
             if (now < _nextSampleTime) return;
             _nextSampleTime = now + sampleIntervalSeconds;
 
@@ -111,7 +114,6 @@ namespace DreamfireGarbageCollector.Scripts
             if (usedBytes <= rearmBytes)
             {
                 _budgetCollectionArmed = true;
-                _warnedOverBudget = false;
             }
 
             if (now - _lastInputTime >= idleSeconds && now - _lastIdleCollectionTime >= idleCollectionIntervalSeconds && usedBytes >= BudgetBytes() / 2)
@@ -122,27 +124,30 @@ namespace DreamfireGarbageCollector.Scripts
                 return;
             }
 
-            if (usedBytes >= BudgetBytes() && (_budgetCollectionArmed || now >= _nextAutomaticCollectionTime) && now - _lastCollectionTime >= minCollectionSpacingSeconds)
+            if (usedBytes > BudgetBytes() && _budgetCollectionArmed && now - _lastCollectionTime >= minCollectionSpacingSeconds)
             {
                 _budgetCollectionArmed = false;
                 CollectNow();
                 AutomaticCollectionCount++;
                 _automaticCollectionTimes.Enqueue(now);
                 while (_automaticCollectionTimes.Count > 5) _automaticCollectionTimes.Dequeue();
-                if (_automaticCollectionTimes.Count == 5 && now - _automaticCollectionTimes.Peek() < 480.0)
+                if (_automaticCollectionTimes.Count == 5 && now - _automaticCollectionTimes.Peek() < 4 * 120.0)
                 {
-                    EffectiveBudgetMb = Math.Min(Math.Max(maxManagedBudgetMb, managedBudgetMb), EffectiveBudgetMb * 1.1);
+                    EffectiveBudgetMb *= 1.1;
                     _automaticCollectionTimes.Clear();
                 }
 
-                _budgetCollectionArmed = LastAfterBytes < BudgetBytes();
-                _nextAutomaticCollectionTime = now + (LastAfterBytes >= BudgetBytes() || LastBeforeBytes - LastAfterBytes < 1024 * 1024 ? ineffectiveRetrySeconds : minCollectionSpacingSeconds);
-                if (LastAfterBytes >= BudgetBytes() && !_warnedOverBudget)
+                _budgetCollectionArmed = LastAfterBytes < BudgetBytes() * rearmAtBudgetFraction;
+                if (!_budgetCollectionArmed)
                 {
-                    Debug.LogWarning($"Managed memory remains above budget after GC: " + $"{LastAfterBytes / (1024 * 1024)} MB / {EffectiveBudgetMb:F0} MB.", this);
-                    _warnedOverBudget = true;
+                    Debug.LogWarning($"Managed memory remains above the GC threshold: " + $"{LastAfterBytes / (1024 * 1024)} MB / {EffectiveBudgetMb:F0} MB.", this);
                 }
             }
+        }
+
+        public void Collect()
+        {
+            if (!DisabledManualCollect) CollectNow();
         }
 
         public void CollectNow()
@@ -155,7 +160,15 @@ namespace DreamfireGarbageCollector.Scripts
             if (!_ownsGcMode) return;
             LastBeforeBytes = Profiler.GetMonoUsedSizeLong();
             double start = Time.realtimeSinceStartupAsDouble;
-            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: compacting);
+            GarbageCollector.GCMode = GarbageCollector.Mode.Enabled;
+            try
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: compacting);
+            }
+            finally
+            {
+                GarbageCollector.GCMode = GarbageCollector.Mode.Disabled;
+            }
             double end = Time.realtimeSinceStartupAsDouble;
             LastAfterBytes = Profiler.GetMonoUsedSizeLong();
             LastDurationMs = (end - start) * 1000.0;
@@ -165,13 +178,38 @@ namespace DreamfireGarbageCollector.Scripts
 
         public IEnumerator CleanupAfterSceneUnload()
         {
-            yield return Resources.UnloadUnusedAssets();
-            CollectNow();
+            if (_cleanupInProgress || !_ownsGcMode) yield break;
+            _cleanupInProgress = true;
+            try
+            {
+                yield return Resources.UnloadUnusedAssets();
+                CollectNow();
+            }
+            finally
+            {
+                _cleanupInProgress = false;
+            }
         }
 
-        private void OnInputEvent(InputEventPtr eventPtr, InputDevice device)
+        private void OnSceneUnloaded(Scene scene)
         {
-            NotifyActivity();
+            if (!_cleanupInProgress) StartCoroutine(CleanupAfterSceneUnload());
+        }
+
+        private bool HadMeaningfulInput()
+        {
+            Keyboard keyboard = Keyboard.current;
+            if (keyboard != null && keyboard.anyKey.wasPressedThisFrame) return true;
+
+            Mouse mouse = Mouse.current;
+            if (mouse != null && (mouse.leftButton.wasPressedThisFrame || mouse.rightButton.wasPressedThisFrame || mouse.middleButton.wasPressedThisFrame)) return true;
+
+            foreach (Gamepad gamepad in Gamepad.all)
+            {
+                if (gamepad.leftStick.ReadValue().sqrMagnitude > 0.09f || gamepad.rightStick.ReadValue().sqrMagnitude > 0.09f || gamepad.dpad.ReadValue().sqrMagnitude > 0.09f || gamepad.leftTrigger.ReadValue() > 0.3f || gamepad.rightTrigger.ReadValue() > 0.3f) return true;
+                if (gamepad.buttonSouth.wasPressedThisFrame || gamepad.buttonNorth.wasPressedThisFrame || gamepad.buttonEast.wasPressedThisFrame || gamepad.buttonWest.wasPressedThisFrame || gamepad.startButton.wasPressedThisFrame || gamepad.selectButton.wasPressedThisFrame || gamepad.leftShoulder.wasPressedThisFrame || gamepad.rightShoulder.wasPressedThisFrame || gamepad.leftStickButton.wasPressedThisFrame || gamepad.rightStickButton.wasPressedThisFrame) return true;
+            }
+            return false;
         }
 
         public void NotifyActivity()
